@@ -64,7 +64,7 @@ meson introspect "$WORK/service" --targets
 For an optional offline test of replica publication and refresh on an x86
 host with DOCA, install pkg-config and liblz4-dev, reconfigure the host
 build with `-DVERNIER_TEST_DOCA=ON`, rebuild, and run CTest. This adds
-the seventh test, `vernier.replica`.
+the `vernier.replica` test.
 
 ## 3. Generate the streams
 
@@ -132,13 +132,25 @@ collect the eight logs from one epoch in a directory. Then run
 python3 bench/summarize.py /path/to/run/cn[0-7].log
 ```
 
-The CSV row includes LOAD and online throughput, the pooled p99 of sampled
-scan latencies, and RDMA READ counts and bytes per online operation.
-`READ_WQE_op` includes MN reads and replica data reads. DPU directory
-reads appear separately in `directory_READ_op`. The total byte count
-includes both. For E50 the denominator includes inserts. The scan p99
-is empty for A–D.
-Gzip-compressed logs with the `.gz` extension also work.
+Gzip-compressed logs with the `.gz` extension also work. Use one workload
+and epoch per invocation. The script checks all eight client IDs, timing
+windows, operation counts and verification results.
+
+| CSV columns | Interpretation |
+| --- | --- |
+| `load_Mops`, `run_Mops` | Millions of operations per second in each timed phase. A scan counts as one operation, independent of its length. |
+| `scan_p99_us`, `get_p99_us`, `write_p99_us` | Pooled p99 in microseconds across samples from all clients. The write metric covers updates in A/B and inserts in D/E. An absent operation has a blank entry. |
+| `load_READ_B_op`, `load_WRITE_B_op`, `load_WQE_op` | RDMA READ bytes, WRITE bytes and total data WQEs per initial insertion. WQEs count reads, writes and atomics. |
+| `load_published`, `load_paired_published` | Successful two-ended publications and the subset that issued the candidate read together with the reservation. These are counts, excluding retried attempts. Modes without these counters leave the fields blank. |
+| `READ_WQE_op`, `directory_READ_op` | MN and replica data reads per online operation, with DPU directory reads reported separately. |
+| `total_READ_B_op`, `directory_B_op` | Online READ bytes per operation, including the DPU directory. The second column gives the directory portion alone. |
+| `load_MN_wait_batches_op`, `MN_wait_batches_op` | MN wait stages per operation during LOAD and online replay. Several requests can share a stage. |
+
+The per-area columns follow [the IO purpose counters](../include/storage/tree_group_io.h).
+For example, `load_base_B_op` measures Base reads during LOAD, while
+`base_B_op` includes both primary and replica Base data during replay.
+`meta_B_op` counts the leaf directory. A combined Base and Delta read
+is charged once to `coalesced_B_op`. The denominator for E50 includes inserts.
 
 For throughput use the total operation count divided by the largest
 `phase_operation_wall_s` across clients. Read `phase_timing phase=load`

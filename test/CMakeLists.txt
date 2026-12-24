@@ -18,6 +18,11 @@ set_tests_properties(vernier.prefix PROPERTIES
 add_test(NAME vernier.traces COMMAND ycsb_trace_tool self-test)
 add_test(NAME vernier.profiles COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/profiles.sh
          $<TARGET_FILE:vernier_bench>)
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME vernier.summary COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_CURRENT_SOURCE_DIR}/summary_test.py)
+endif()
 
 option(VERNIER_TEST_DOCA "Test replica publication on the CPU with the DOCA SDK" OFF)
 if(NOT VERNIER_TEST_DOCA)

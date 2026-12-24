@@ -51,18 +51,16 @@ export MLX5_TOTAL_UUARS=100
 if [[ $role == dpu ]] && ((!use_dpu)); then
     die "Only hot-base and full use a DPU"
 fi
-if [[ $role == mn ]] && ((!use_dpu)); then
-    exec "${ART_HOST:?Set ART_HOST to the vernier_mn executable}" --role server --host "${MN_ADDR:?}" \
-        --port "$mn_port" --gid_idx "${GID_INDEX:?}" --mr_id "$mr_id" --mem_gb "$mn_gib" --replicas 0
-fi
 if [[ $role == mn ]]; then
-    export DMINDEX_DPU_EXPORT_ROOT="${EXPORT_ROOT:?Set a private directory on the MN}"
-    export DMINDEX_DPU_HOST_PCI="${MN_PCI:?Set the host PCI device}"
-    export DMINDEX_S2_EPOCH="$RUN_EPOCH"
-    [[ -d $EXPORT_ROOT && ! -e $EXPORT_ROOT/$RUN_EPOCH && ! -L $EXPORT_ROOT/$RUN_EPOCH ]] ||
-        die "Create EXPORT_ROOT and choose an unused epoch"
+    if ((use_dpu)); then
+        export DMINDEX_DPU_EXPORT_ROOT="${EXPORT_ROOT:?Set a private directory on the MN}"
+        export DMINDEX_DPU_HOST_PCI="${MN_PCI:?Set the host PCI device}"
+        export DMINDEX_S2_EPOCH="$RUN_EPOCH"
+        [[ -d $EXPORT_ROOT && ! -e $EXPORT_ROOT/$RUN_EPOCH && ! -L $EXPORT_ROOT/$RUN_EPOCH ]] ||
+            die "Create EXPORT_ROOT and choose an unused epoch"
+    fi
     exec "${ART_HOST:?Set ART_HOST to the vernier_mn executable}" --role server --host "${MN_ADDR:?}" \
-        --port "$mn_port" --gid_idx "${GID_INDEX:?}" --mr_id "$mr_id" --mem_gb "$mn_gib"
+        --port "$mn_port" --gid_idx "${GID_INDEX:?}" --mr_id "$mr_id" --mem_gb "$mn_gib" --replicas "$use_dpu"
 fi
 
 configure_layout

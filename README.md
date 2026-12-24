@@ -33,7 +33,8 @@ cmake --install build --prefix "$PWD/install"
 ./run.sh plan
 ```
 
-Expect seven passing tests and a `native_plan` line with `wire_version=3`.
+Expect seven native and profile checks plus one log parser test when
+Python 3 is available. The `native_plan` line should include `wire_version=3`.
 The message `execution disabled` confirms that no benchmark was started.
 See [test/](test/) for the wire-format, locator, model, and optional replica checks.
 
@@ -72,15 +73,19 @@ For scans, `VERNIER_MODE` controls which components run.
 | `hot-base` | Compact locator | Summaries and two-ended append | Compressed Base |
 | `full` (default) | Compact locator | Summaries and two-ended append | Compressed Base and clustered Delta |
 
-For the cumulative ablation, run `basic`, `loc`, `direct`, `hot-base` and
-`full` on the same input. Compare `li-e0` with `loc` to change only the
-Base locator within each Extent. Both use the same upper index and Delta layout.
+For the cumulative ablation, use `basic`, `loc`, `direct` and `full` on
+the same input. Add `hot-base` between `direct` and `full` to separate
+the two replica types. The change from `loc` to `direct` includes both
+summary maintenance and two-ended append. To isolate the locator, use
+`basic`, `li-e0` and `loc`. All three keep the same upper index and Delta layout.
 
 Scans support `VERNIER_VALUE_BYTES=8`, `32`, `128` or `256`.
 Point workloads use direct mode. See the [cluster guide](docs/cluster.md)
 for trace creation, hardware setup, launch order and result checks.
 Run `python3 bench/summarize.py logs/cn[0-7].log` on the eight client
-logs to report throughput, scan p99 and RDMA READ traffic.
+logs for separate LOAD and online counters, throughput and per-operation
+p99 latencies. The [metric definitions](docs/cluster.md#5-check-the-result)
+explain the byte and request counts.
 Use the [baseline guide](baselines/README.md) to replay the same 8-byte
 workloads on the four comparison indexes.
 

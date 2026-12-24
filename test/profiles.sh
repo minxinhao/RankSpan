@@ -30,3 +30,16 @@ check scan50  basic    8   '' shortsep 4 50  0 0 0
 check e50     direct   8   '' b        4 50  1 0 0
 check A       ''       8   '' b        4 100 1 0 0
 check C       ''       8   1  b        1 100 1 0 0
+
+# Inspect the server arguments without starting a server or exporting memory.
+check_server() (
+    export ART_HOST=/bin/echo MN_ADDR GID_INDEX RUN_EPOCH
+    export VERNIER_MODE=$1 VERNIER_VALUE_BYTES=$2 VERNIER_WORKLOAD=scan1
+    export EXPORT_ROOT="$PWD" MN_PCI=unused
+    actual=$(./run.sh mn)
+    [[ $actual == *"--mem_gb $3 --replicas $4" ]]
+)
+check_server loc      256 256 0
+check_server direct   8   160 0
+check_server hot-base 8   160 1
+check_server full     256 256 1

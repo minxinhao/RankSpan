@@ -2212,7 +2212,6 @@ class EntryClient {
     try {
       require(c.meta->is_compact_native(), "compact reader format");
       compact_native::View view(c.meta->geometry, c.meta->wire);
-      unsigned ds_rank_hi = view.n, ds_rank_lo = view.n;
       io_.perf.Stop(view_token);
       auto selection = io_.perf.Measure(io_.detailed_perf ? dmindex::perf::Metric::DCodecQuery
                                                           : dmindex::perf::Metric::CandidateSelect,

@@ -4,7 +4,6 @@
 #include "storage/rdma_device.h"
 
 #include <bit>
-#include "full_meta_preload.h"
 #include "locator/b_get_mode.h"
 #include "storage/cn_read_proxy.h"
 #include <sys/syscall.h>
@@ -31,6 +30,7 @@ static_assert(index_bench::range_entry::WireKind == 2);
 #include <ctime>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <fstream>
 #include <numeric>
 #include <random>
@@ -758,35 +758,6 @@ struct CqWorkerPmu {
   }
 };
 
-struct DpuHotScanLearning {
-  static constexpr uint64_t period = 8192;
-  static constexpr uint64_t stride = period / DpaHotScanSamplesPerSource;
-  static constexpr uint64_t second_start = 196608;
-  struct Source {
-    std::array<std::array<uint64_t, DpaHotScanSamplesPerSource>, DpaHotScanRounds> samples{};
-    std::atomic<unsigned> ready{0};
-  };
-  std::array<Source, 16> sources;
-  std::array<index_bench::tree_group::DpuHotScanTable, DpaHotScanRounds> tables;
-  std::atomic<const index_bench::tree_group::DpuHotScanTable *> latest{nullptr};
-  std::array<uint64_t, DpaHotScanRounds> installed_after{};
-  r_addr scratch{};
-  unsigned active = 0, reported = 0, built = 0;
-  uint64_t sample_bytes = 0, raw_bytes = 0, control_requests = 0, control_reply_bytes = 0;
-
-  void observe(unsigned source, uint64_t local, uint64_t key) {
-    const unsigned round = local >= second_start;
-    const uint64_t offset = round ? local - second_start : local;
-    if (offset >= period)
-      return;
-    auto &state = sources[source];
-    if (offset % stride == source % stride)
-      state.samples[round][offset / stride] = key;
-    if (offset + 1 == period)
-      state.ready.store(round + 1, std::memory_order_release);
-  }
-};
-
 uint64_t online_base_read_bytes(const index_bench::tree_group::IoStats &stats) {
   uint64_t bytes = stats.dpu_base_read_bytes + stats.dpu_base_joint_bytes;
   for (const auto &purpose : stats.by)
@@ -795,6 +766,9 @@ uint64_t online_base_read_bytes(const index_bench::tree_group::IoStats &stats) {
 }
 
 struct DpuBaseLearning {
+  static constexpr uint64_t period = 8192;
+  static constexpr uint64_t stride = period / DpaHotScanSamplesPerSource;
+
   static constexpr std::array<const char *, 16> metric_names{"scans",
                                                              "candidates",
                                                              "no_copy",
@@ -867,7 +841,7 @@ struct DpuBaseLearning {
        early_batch = false;
   bool recycle = false, recycle_acked = false, prioritize_cow = false;
   unsigned renewal_batches = 1;
-  uint64_t heat_operations = DpuHotScanLearning::period;
+  uint64_t heat_operations = DpuBaseLearning::period;
   unsigned delta_control_source = 0;
   r_addr delta_scratch{};
   uint64_t delta_control_requests = 0, delta_directory_bytes = 0, delta_directory_reads = 0;
@@ -973,14 +947,8 @@ struct Driver {
   std::vector<std::unique_ptr<dmindex::runtime::compact::NativeWords>> words;
   std::vector<std::chrono::steady_clock::time_point> source_begin, source_end;
   uint32_t control_phase = 0;
-  std::unique_ptr<DpuHotScanLearning> dpu_hot_learning;
   std::unique_ptr<DpuBaseLearning> dpu_base_learning;
   uint64_t dpu_window_sequence = 0;
-  bool ordered_delta_active = false;
-  std::vector<index_bench::art_ra::OrderedDeltaView> ordered_delta_views;
-  std::vector<index_bench::tree_group::DpuDeltaResident> dpa_delta_resident;
-  std::vector<index_bench::tree_group::DpuOrderedDeltaView> dpu_ordered_delta_views;
-  std::vector<index_bench::art_ra::DeltaPrefixProbe> delta_prefix_probes;
   using DiagnosticPlan = range_node::EntryClient::DiagnosticPlan;
   struct DiagnosticSource {
     std::unique_ptr<range_node::EntryClient> client;
@@ -1027,9 +995,6 @@ struct Driver {
   uint64_t diagnostic_slow_ns = 0;
   bool diagnostic_independent_results = false, diagnostic_cpu_boost = false;
   bool full_meta_mode = false;
-  bool codec_full_control = false;
-  std::optional<index_bench::compact_codec::Kind> codec_preload_canary_arm;
-  uint64_t codec_canary_digest = 0;
   bool sample_phase = false;
   std::vector<uint64_t> sample_offsets, wall_clock_floor;
   std::vector<std::vector<dmindex::replay::OperationLatencySample>> operation_samples;
@@ -1037,148 +1002,6 @@ struct Driver {
   std::vector<std::vector<CompactQueryObservation>> compact_sample_observations;
   bool synthetic_global_absent = false;
 };
-
-struct ScanCorpusImage {
-  std::vector<uint8_t> bytes;
-  uint64_t raw_bytes;
-};
-
-task<ScanCorpusImage> capture_dpu_scan_corpus(Driver &d, const std::vector<uint64_t> &logical_keys,
-                                              uint64_t epoch, bool encode_on_cn) {
-  namespace ra = index_bench::art_ra;
-  namespace wire = index_bench::tree_group::dpu_delta;
-  const bool synthetic = d.cfg.trace_mode == "synthetic";
-  auto &io = *d.ios[0];
-  ra::Reader reader(io, d.index->root(), d.index->ra_layout(), d.index->ra_cache.get(), nullptr);
-  using Encode = int (*)(const char *, char *, int, int);
-  void *library = encode_on_cn ? dlopen("liblz4.so.1", RTLD_NOW | RTLD_LOCAL) : nullptr;
-  require(!encode_on_cn || library, "DPU Scan corpus LZ4 runtime");
-  const std::unique_ptr<void, decltype(&dlclose)> lz4(library, &dlclose);
-  const auto encode =
-      library ? reinterpret_cast<Encode>(dlsym(lz4.get(), "LZ4_compress_default")) : nullptr;
-  require(!encode_on_cn || encode, "DPU Scan corpus LZ4 entry");
-
-  DpaScanCorpusHeader corpus{};
-  corpus.epoch = epoch;
-  corpus.count = logical_keys.size();
-  require(corpus.count && corpus.count <= DpaScanCorpusMaxFrames, "Scan corpus frame count");
-  std::vector<uint8_t> image(dpa_scan_corpus_directory_bytes(corpus.count));
-  const auto capacity =
-      corpus.count > DpaScanCorpusFrames ? DpaScanCorpusMaxCapacity : DpaScanCorpusCapacity;
-  std::vector<uint8_t> plain;
-  std::vector<uint8_t> compressed(wire::MaxScanReply);
-  index_test::TraceScratch scratch;
-  uint64_t raw_bytes = 0;
-  for (uint32_t i = 0; i < corpus.count; ++i) {
-    const auto logical = logical_keys[i];
-    auto rows = co_await reader.scan(synthetic ? d.rows.at(logical).key : tt::key27(logical),
-                                     DpaScanCorpusLength);
-    if (synthetic) {
-      const auto count = std::min<uint64_t>(DpaScanCorpusLength, d.cfg.records - logical);
-      require(rows.size() == count && std::equal(rows.begin(), rows.end(), d.rows.begin() + logical,
-                                                 [](const auto &a, const auto &b) {
-                                                   return a.key == b.key && a.value == b.value;
-                                                 }),
-              "synthetic DPU Scan corpus row verification");
-    } else {
-      tt::verify_scan(rows, logical, d.cfg.records, DpaScanCorpusLength, scratch);
-    }
-    require(!rows.empty(), "DPU Scan corpus empty frame");
-    plain.clear();
-    for (const auto &row : rows) {
-      require(row.key.size() <= UINT16_MAX && row.value.size() <= UINT16_MAX,
-              "DPU Scan corpus record sizes");
-      const uint16_t sizes[] = {static_cast<uint16_t>(row.key.size()),
-                                static_cast<uint16_t>(row.value.size())};
-      const auto *size_bytes = reinterpret_cast<const uint8_t *>(sizes);
-      plain.insert(plain.end(), size_bytes, size_bytes + sizeof(sizes));
-      plain.insert(plain.end(), row.key.begin(), row.key.end());
-      plain.insert(plain.end(), row.value.begin(), row.value.end());
-    }
-    require(plain.size() <= wire::MaxScanReply - sizeof(wire::Response),
-            "DPU Scan corpus frame size");
-    const uint32_t original = plain.size();
-    int zipped = 0;
-    if (encode) {
-      zipped = encode(reinterpret_cast<const char *>(plain.data()),
-                      reinterpret_cast<char *>(compressed.data()), original, compressed.size());
-      require(zipped > 0 && uint32_t(zipped) + sizeof(original) < original,
-              "DPU Scan corpus LZ4 result");
-    }
-    wire::Response response;
-    response.sequence = i + 1;
-    response.magic = encode ? wire::CompressedReplyMagic : wire::ReplyMagic;
-    response.count = rows.size();
-    response.bytes = sizeof(response) + (encode ? sizeof(original) + zipped : original);
-    require(image.size() + response.bytes <= capacity, "Scan corpus image capacity");
-    const DpaScanCorpusFrame descriptor{static_cast<uint32_t>(image.size()), response.bytes};
-    std::memcpy(image.data() + sizeof(corpus) + i * sizeof(descriptor), &descriptor,
-                sizeof(descriptor));
-    const auto *frame_header = reinterpret_cast<const uint8_t *>(&response);
-    const auto *size_header = reinterpret_cast<const uint8_t *>(&original);
-    image.insert(image.end(), frame_header, frame_header + sizeof(response));
-    if (encode) {
-      image.insert(image.end(), size_header, size_header + sizeof(original));
-      image.insert(image.end(), compressed.begin(), compressed.begin() + zipped);
-    } else {
-      image.insert(image.end(), plain.begin(), plain.end());
-    }
-    raw_bytes += sizeof(response) + original;
-  }
-  corpus.bytes = image.size();
-  std::memcpy(image.data(), &corpus, sizeof(corpus));
-  co_return ScanCorpusImage{std::move(image), raw_bytes};
-}
-
-task<> write_scan_corpus_mn(NativeIo &io, r_addr address, const void *data, uint32_t length) {
-  const auto *bytes = static_cast<const uint8_t *>(data);
-  for (uint32_t offset = 0; offset < length;) {
-    const auto count = std::min(4096u, length - offset);
-    co_await io.write(address + offset, bytes + offset, count, Purpose::Publication);
-    offset += count;
-  }
-}
-
-void emit_scan_block_ranges(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster) {
-  if (d.cfg.cn_id != 0 || d.cfg.trace_mode == "synthetic")
-    return;
-  const auto &dictionary = index_bench::tree_group::unified_trace_test::input_dictionary;
-  require(dictionary && dictionary->size() == d.cfg.records,
-          "Scan block snapshot ordered dictionary");
-  const auto ranges =
-      cluster.rdma_context(0, 0)->client()->run(index_bench::art_ra::quiescent_extent_ranges(
-          *d.ios[0], d.index->root(), d.index->ra_layout()));
-  const auto lower_rank = [&](std::string_view key) {
-    uint64_t lo = 0, hi = d.cfg.records;
-    while (lo < hi) {
-      const auto mid = lo + (hi - lo) / 2;
-      if (dictionary->key(mid) < key)
-        lo = mid + 1;
-      else
-        hi = mid;
-    }
-    return lo;
-  };
-  std::vector<std::pair<uint64_t, uint64_t>> ranks;
-  for (const auto &range : ranges) {
-    const auto lo = lower_rank(range.lower);
-    const auto hi = range.upper ? lower_rank(*range.upper) : d.cfg.records;
-    require(hi >= lo && hi - lo == range.records, "Scan block snapshot live Extent rank span");
-    if (hi != lo)
-      ranks.emplace_back(lo, hi);
-  }
-  std::sort(ranks.begin(), ranks.end());
-  uint64_t covered = 0;
-  for (auto [lo, hi] : ranks) {
-    require(lo == covered, "Scan block snapshot Extent coverage");
-    covered = hi;
-  }
-  require(covered == d.cfg.records, "Scan block snapshot total record coverage");
-  std::cout << "art_ra_scan_block_snapshot extents=" << ranks.size() << " records=" << covered
-            << '\n';
-  for (auto [lo, hi] : ranks)
-    std::cout << "art_ra_scan_block_extent lo=" << lo << " hi=" << hi << '\n';
-}
 
 using BaseViewWireHeader = DpaBaseViewWireHeader;
 uint64_t base_view_rank(Driver &d, std::string_view key) {
@@ -1329,12 +1152,10 @@ task<> verify_dpu_base_view_updates(Driver &d) {
       continue;
     const auto count = std::min<uint64_t>(200, hi - lo - 1);
     const auto n = io.stats.dpu_base_reads;
-    const auto used = client.ra_coverage.ordered_delta_stats[0].used;
     const auto ordered_saved = io.stats.dpu_ordered_delta_saved_bytes;
     auto rows = co_await client.scan(d.rows[lo + 1].key, count, ScanMode::CountPlanned);
     verify(lo + 1, count, rows);
     if (io.stats.dpu_base_reads == n + 1 &&
-        (!d.ordered_delta_active || client.ra_coverage.ordered_delta_stats[0].used > used) &&
         (!io.dpu_ordered_delta || io.stats.dpu_ordered_delta_saved_bytes > ordered_saved)) {
       rank = lo + 1;
       length = count;
@@ -1437,16 +1258,10 @@ task<> verify_dpu_base_view_updates(Driver &d) {
                                                ra::Control::Legacy::generation(before.control),
           "Base view gate COW did not change live extent generation");
   hits = io.stats.dpu_base_reads;
-  const auto matched = client.ra_coverage.ordered_delta_stats[0].matched;
   const auto ordered_reads = io.stats.dpu_ordered_delta_reads;
   rows = co_await client.scan(key, length, ScanMode::CountPlanned);
   verify(rank, length, rows);
   require(io.stats.dpu_base_reads == hits, "Base view gate used old Base after COW");
-  if (d.ordered_delta_active) {
-    require(client.ra_coverage.ordered_delta_stats[0].matched == matched,
-            "combined Base and ordered Delta gate used old Delta after COW");
-    std::cout << "art_ra_base_delta_gate shared_scan=1 delta_cow_fallback=1 status=PASS\n";
-  }
   if (io.dpu_ordered_delta) {
     require(io.stats.dpu_ordered_delta_reads == ordered_reads,
             "DPU ordered Delta used an old generation");
@@ -2746,507 +2561,6 @@ void prepare_dpu_online_base(Driver &d, index_bench::bltree::BlTreeRdmaCluster &
   cluster.rdma_context(0, 0)->client()->run(gate());
 }
 
-void prepare_scan_reply_cache(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster) {
-  if (std::getenv("DMINDEX_ART_RA_DPU_BASE_VIEW")) {
-    require(d.cfg.options.art_ra && d.ios[0]->dpu_scan_read, "Base view READ configuration");
-    prepare_dpu_online_base(d, cluster);
-    return;
-  }
-  const char *local_ids = std::getenv("DMINDEX_ART_RA_CN_HOT_IDS");
-  if (!local_ids && !d.ios[0]->dpu_hot_scan_mode)
-    return;
-  const bool synthetic = d.cfg.trace_mode == "synthetic";
-  require((d.control || d.cfg.num_cn == 1) && d.cfg.post_load_full_verifier &&
-              d.cfg.query_exact_verifier &&
-              (d.cfg.query_phases == "scan" || (synthetic && d.cfg.query_phases == "all")) &&
-              d.cfg.lengths == std::vector<size_t>{DpaScanCorpusLength},
-          "DPU Scan corpus requires a verified read-only Scan200");
-  if (!local_ids &&
-      std::string_view(std::getenv("DMINDEX_ART_RA_DPU_FULL_SCAN")) == "precompressed-online") {
-    require(!synthetic && d.cfg.threads == 16 && d.cfg.coros == 1 && d.cfg.num_cn <= 8,
-            "DPU Scan learning uses common 16T1c trace sources");
-    d.dpu_hot_learning = std::make_unique<DpuHotScanLearning>();
-    const auto arena = d.cfg.cn_id * d.cfg.threads;
-    d.dpu_hot_learning->scratch = d.index->arenas.at(arena)->allocate(
-        DpaScanCorpusCapacity, 64, index_bench::tree_group::AllocationKind::ScanCorpus);
-    d.ios[0]->bind_dpu_scan_scratch(d.dpu_hot_learning->scratch, DpaScanCorpusCapacity);
-    for (auto &io : d.ios)
-      io->dpu_learned_scans = &d.dpu_hot_learning->latest;
-    return;
-  }
-  const char *ids = local_ids ? local_ids : std::getenv("DMINDEX_ART_RA_DPU_HOT_IDS");
-  const char *starts_file = std::getenv("DMINDEX_ART_RA_DPU_HOT_IDS_FILE");
-  require((ids && *ids) != (starts_file && *starts_file), "Scan corpus needs one hot-start input");
-
-  namespace tg = index_bench::tree_group;
-  using Coord = dmindex::runtime::compact::Control;
-  constexpr auto publication_word = Coord::kOffset + Coord::kBytes;
-  auto keys = std::make_shared<tg::DpuHotScanTable>();
-  keys->epoch = d.cfg.run_epoch ? d.cfg.run_epoch : 1;
-  const auto key_of = [&](uint64_t logical) {
-    return synthetic ? d.rows.at(logical).key : tt::key27(logical);
-  };
-  std::vector<uint64_t> logical_keys;
-  if (starts_file) {
-    std::ifstream input(starts_file, std::ios::binary | std::ios::ate);
-    const auto bytes = input.tellg();
-    require(bytes > 0 && bytes <= std::streamoff(DpaScanCorpusMaxFrames * sizeof(uint64_t)) &&
-                bytes % sizeof(uint64_t) == 0,
-            "Scan corpus start file size");
-    logical_keys.resize(bytes / sizeof(uint64_t));
-    input.seekg(0);
-    require(bool(input.read(reinterpret_cast<char *>(logical_keys.data()), bytes)),
-            "Scan corpus start file read");
-  } else {
-    for (std::string_view remaining(ids); !remaining.empty();) {
-      const auto comma = remaining.find(',');
-      const auto token = remaining.substr(0, comma);
-      uint64_t logical = 0;
-      const auto parsed = std::from_chars(token.data(), token.data() + token.size(), logical);
-      require(parsed.ec == std::errc{} && parsed.ptr == token.data() + token.size() &&
-                  logical_keys.size() < DpaScanCorpusMaxFrames,
-              "Scan corpus start");
-      logical_keys.push_back(logical);
-      if (comma == std::string_view::npos)
-        break;
-      remaining.remove_prefix(comma + 1);
-    }
-  }
-  for (uint32_t i = 0; i < logical_keys.size(); ++i) {
-    require(logical_keys[i] < d.cfg.records, "Scan corpus start bounds");
-    keys->keys.add(key_of(logical_keys[i]), i + 1);
-  }
-  keys->keys.finish();
-  if (local_ids) {
-    const auto begin = Coord::Clock::now();
-    auto image = cluster.rdma_context(0, 0)->client()->run(
-        capture_dpu_scan_corpus(d, logical_keys, keys->epoch, false));
-    auto cache = std::make_shared<tg::LocalScanReplies>();
-    cache->keys = std::move(keys->keys);
-    cache->image = std::move(image.bytes);
-    cache->image.shrink_to_fit();
-    for (auto &io : d.ios)
-      io->local_scan_replies = cache;
-    std::cout
-        << "art_ra_cn_scan_corpus cn=" << d.cfg.cn_id << " frames=" << cache->keys.size()
-        << " raw_B=" << image.raw_bytes << " image_B=" << cache->image.size()
-        << " key_directory_B=" << cache->keys.allocated_bytes()
-        << " allocated_B=" << cache->image.capacity() << " wall_ns="
-        << std::chrono::duration_cast<std::chrono::nanoseconds>(Coord::Clock::now() - begin).count()
-        << " status=PASS\n";
-    emit_scan_block_ranges(d, cluster);
-    return;
-  }
-
-  auto setup = [&]() -> task<> {
-    if (d.cfg.cn_id == 0) {
-      const auto start = Coord::Clock::now();
-      auto &io = *d.ios[0];
-      require(!io.dpu_scan_raw || io.dpu_scan_read, "Raw frames use one-sided READ");
-      auto image = co_await capture_dpu_scan_corpus(d, logical_keys, keys->epoch, !io.dpu_scan_raw);
-      const auto bytes = static_cast<uint32_t>(image.bytes.size());
-      uint64_t frame_digest = 14695981039346656037ULL;
-      for (size_t i = sizeof(uint64_t); i < image.bytes.size(); ++i)
-        frame_digest = (frame_digest ^ image.bytes[i]) * 1099511628211ULL;
-      const auto address =
-          d.index->arenas.at(0)->allocate(bytes, 64, tg::AllocationKind::ScanCorpus);
-      co_await write_scan_corpus_mn(io, address, image.bytes.data(), bytes);
-      co_await io.publish_dpu_scan_corpus(address, bytes, keys->epoch);
-      if (d.control)
-        co_await d.words[0]->store(publication_word, keys->epoch);
-      std::cout << "art_ra_dpu_scan_corpus cn=0 frames=" << logical_keys.size()
-                << " raw_B=" << image.raw_bytes << " resident_B=" << bytes
-                << " frame_digest=" << frame_digest << " wall_ns="
-                << std::chrono::duration_cast<std::chrono::nanoseconds>(Coord::Clock::now() - start)
-                       .count()
-                << " status=PASS\n"
-                << std::flush;
-    } else {
-      auto &words = *d.words[0];
-      const auto deadline = Coord::Clock::now() + std::chrono::milliseconds(d.control->timeout_ms);
-      while ((co_await words.load(publication_word)) != keys->epoch)
-        co_await d.control->pending(words, deadline);
-    }
-  };
-  cluster.rdma_context(0, 0)->client()->run(setup());
-  if (d.ios[0]->dpu_scan_read)
-    keys->remote_frames = cluster.rdma_context(0, 0)->client()->run(
-        d.ios[0]->read_dpu_scan_directory(logical_keys.size(), keys->epoch));
-  for (auto &io : d.ios)
-    io->dpu_hot_scans = keys;
-  std::cout << "art_ra_dpu_scan_directory cn=" << d.cfg.cn_id << " frames=" << keys->keys.size()
-            << " key_directory_B=" << keys->keys.allocated_bytes()
-            << " read_directory_B=" << keys->remote_frames.capacity() * sizeof(DpaScanCorpusFrame)
-            << '\n';
-}
-
-task<> advance_dpu_scan_learning(Driver &d, uint64_t completed) {
-  auto &learning = *d.dpu_hot_learning;
-  const unsigned round = learning.active + 1;
-  if (round > DpaHotScanRounds)
-    co_return;
-  auto &io = *d.ios[0];
-  namespace wire = index_bench::tree_group::dpu_delta;
-  auto control = [&](uint16_t flag, uint32_t bytes = 0, uint16_t count = 0) {
-    wire::Header request;
-    request.flags = flag;
-    request.extent = bytes ? learning.scratch.p_addr : 0;
-    request.control = bytes;
-    request.generation = round;
-    request.delta_offset = d.cfg.cn_id;
-    request.count = count;
-    request.reserved = d.cfg.run_epoch;
-    ++learning.control_requests;
-    return io.dpu_scan_control(request);
-  };
-  if (learning.reported < round) {
-    if (!std::all_of(learning.sources.begin(), learning.sources.end(), [&](const auto &source) {
-          return source.ready.load(std::memory_order_acquire) >= round;
-        }))
-      co_return;
-    std::vector<uint64_t> samples;
-    samples.reserve(learning.sources.size() * DpaHotScanSamplesPerSource);
-    for (const auto &source : learning.sources) {
-      const auto &keys = source.samples[round - 1];
-      samples.insert(samples.end(), keys.begin(), keys.end());
-    }
-    const uint32_t bytes = samples.size() * sizeof(uint64_t);
-    co_await io.stage_dpu_scan_data(samples.data(), bytes);
-    co_await control(DpaHotScanReport, bytes, d.cfg.num_cn);
-    learning.sample_bytes += bytes;
-    learning.reported = round;
-  }
-  if (d.cfg.cn_id == 0 && learning.built < round) {
-    auto keys = co_await control(DpaHotScanPlanQuery);
-    learning.control_reply_bytes += keys.size() * sizeof(uint64_t);
-    if (!keys.empty()) {
-      auto image = co_await capture_dpu_scan_corpus(d, keys, d.cfg.run_epoch, false);
-      co_await io.stage_dpu_scan_data(image.bytes.data(), image.bytes.size());
-      co_await control(DpaHotScanInstall, image.bytes.size());
-      learning.raw_bytes += image.bytes.size();
-      learning.built = round;
-    }
-  }
-  const auto ready = co_await control(DpaHotScanReadyQuery);
-  learning.control_reply_bytes += ready.size() * sizeof(uint64_t);
-  if (!ready.empty()) {
-    auto &table = learning.tables[round - 1];
-    table.epoch = d.cfg.run_epoch;
-    table.round = round;
-    for (uint32_t i = 0; i < ready.size(); ++i) {
-      require(ready[i] < d.cfg.records, "DPU Scan learning selected start identity");
-      table.keys.add(tt::key27(ready[i]), i + 1);
-    }
-    table.keys.finish();
-    learning.latest.store(&table, std::memory_order_release);
-    learning.installed_after[round - 1] = completed;
-    learning.active = round;
-  }
-}
-
-void prepare_dpu_delta_prefill(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster) {
-  const auto *enabled = std::getenv("DMINDEX_ART_RA_DPU_PREFILL");
-  if (!enabled || d.ios[0]->dpu_online_ordered_delta)
-    return;
-  const std::string_view prefill(enabled);
-  const bool include_base = prefill == "base-delta";
-  if (prefill != "1" && !include_base)
-    return;
-  namespace ra = index_bench::art_ra;
-  namespace tg = index_bench::tree_group;
-  using Coord = dmindex::runtime::compact::Control;
-  // This publication word is shared with the mutually exclusive MN prefix preparation.
-  constexpr auto slot = Coord::kOffset + Coord::kBytes;
-  static_assert(slot + 24 < (8ULL << 20));
-  const bool membership = d.ios[0]->dpu_delta_membership;
-  const bool ordered = d.ios[0]->dpu_ordered_delta;
-  constexpr auto chunk = ra::OrderedDeltaBuild::TransferBytes;
-  const auto publish_directory = [&](const auto &directory) -> task<> {
-    if (!d.control)
-      co_return;
-    auto &words = *d.words[0];
-    uint64_t raw = 0;
-    if (!directory.empty()) {
-      const size_t bytes = directory.size() * sizeof(directory.front());
-      const auto address = d.index->arenas.at(0)->allocate(bytes, 64, AllocationKind::ScanCorpus);
-      const auto *data = reinterpret_cast<const uint8_t *>(directory.data());
-      auto &io = *d.ios[0];
-      for (uint64_t offset = 0; offset < bytes; offset += chunk)
-        co_await io.write(address + offset, data + offset,
-                          std::min<uint64_t>(chunk, bytes - offset), Purpose::Publication);
-      raw = addr_raw(address);
-    }
-    co_await words.store(slot + 8, raw);
-    co_await words.store(slot + 16, directory.size());
-  };
-  const auto read_directory = [&](auto &directory, uint64_t entries) -> task<> {
-    const auto raw = co_await d.words[0]->load(slot + 8);
-    require(bool(raw) == bool(entries) && entries <= 65536, "DPU Delta directory bounds");
-    if (!entries)
-      co_return;
-    r_addr address;
-    std::memcpy(&address, &raw, sizeof(raw));
-    require(address.mem_id == 0 && !(address.p_addr & 63), "DPU Delta directory owner");
-    directory.resize(entries);
-    const auto bytes = entries * sizeof(directory.front());
-    auto *out = reinterpret_cast<char *>(directory.data());
-    auto &io = *d.ios[0];
-    for (uint64_t offset = 0; offset < bytes; offset += chunk)
-      co_await io.read(address + offset, out + offset, std::min<uint64_t>(chunk, bytes - offset),
-                       Purpose::Directory);
-  };
-  auto *rdma = cluster.rdma_context(0, 0)->client();
-  auto setup = [&]() -> task<> {
-    if (d.cfg.cn_id == 0) {
-      const auto begin = Coord::Clock::now();
-      auto result = co_await ra::prefill_dpu_delta(*d.ios[0], d.index->root(), d.index->ra_layout(),
-                                                   include_base);
-      if (membership) {
-        d.dpa_delta_resident = std::move(result.resident);
-        require(d.dpa_delta_resident.size() == result.extents,
-                "DPA Delta resident directory cardinality");
-        co_await publish_directory(d.dpa_delta_resident);
-      }
-      if (ordered) {
-        d.dpu_ordered_delta_views = std::move(result.ordered);
-        require(d.dpu_ordered_delta_views.size() == result.extents,
-                "DPU ordered Delta directory cardinality");
-        co_await publish_directory(d.dpu_ordered_delta_views);
-      }
-      if (d.control) {
-        if (!membership && !ordered)
-          co_await d.words[0]->store(slot + 16, result.extents);
-        co_await d.words[0]->store(slot, d.cfg.run_epoch);
-      }
-      if (!result.extents)
-        for (auto &io : d.ios)
-          io->dpu_delta_prefill_empty = true;
-      const auto elapsed =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(Coord::Clock::now() - begin).count();
-      std::cout << "art_ra_dpu_prefill cn=0 extents=" << result.extents << " bytes=" << result.bytes
-                << " base_bytes=" << result.base_bytes
-                << " delta_bytes=" << result.bytes - result.base_bytes
-                << " skipped_extents=" << result.skipped_extents
-                << " skipped_delta_B=" << result.skipped_bytes << " prefill_rpc=" << result.rpc
-                << " budget_skipped_extents=" << result.budget_skipped_extents
-                << " budget_skipped_delta_B=" << result.budget_skipped_bytes
-                << " navigation_B=" << result.navigation_bytes
-                << " navigation_reads=" << result.navigation_reads
-                << " navigation_batches=" << result.navigation_batches
-                << " navigation_read_ns=" << result.navigation_read_ns << " wall_ns=" << elapsed
-                << " status=PASS\n"
-                << std::flush;
-    } else {
-      require(bool(d.control), "DPU Delta prefill shared control");
-      auto &words = *d.words[0];
-      const auto deadline = Coord::Clock::now() + std::chrono::milliseconds(d.control->timeout_ms);
-      while ((co_await words.load(slot)) != d.cfg.run_epoch)
-        co_await d.control->pending(words, deadline);
-      const auto entries = co_await words.load(slot + 16);
-      if (!entries)
-        for (auto &io : d.ios)
-          io->dpu_delta_prefill_empty = true;
-      if (membership)
-        co_await read_directory(d.dpa_delta_resident, entries);
-      if (ordered)
-        co_await read_directory(d.dpu_ordered_delta_views, entries);
-    }
-    if (ordered) {
-      uint64_t prev = 0;
-      for (const auto &entry : d.dpu_ordered_delta_views) {
-        require(entry.extent > prev && entry.generation && entry.bytes && entry.records &&
-                    entry.bytes <= d.index->ra_layout().delta_capacity && entry.records <= 170 &&
-                    !(entry.offset & 63) && !entry.reserved &&
-                    entry.offset <= UINT32_MAX - entry.bytes,
-                "DPU ordered Delta directory entry");
-        prev = entry.extent;
-      }
-      for (auto &io : d.ios)
-        io->dpu_ordered_delta_views = &d.dpu_ordered_delta_views;
-      std::cout << "art_ra_dpu_ordered_delta_directory cn=" << d.cfg.cn_id
-                << " extents=" << d.dpu_ordered_delta_views.size()
-                << " bytes=" << d.dpu_ordered_delta_views.size() * sizeof(tg::DpuOrderedDeltaView)
-                << " status=PASS" << std::endl;
-    }
-    if (membership) {
-      uint64_t prev = 0;
-      for (const auto &entry : d.dpa_delta_resident) {
-        require(entry.extent > prev && entry.generation && entry.bytes &&
-                    entry.bytes <= d.index->ra_layout().delta_capacity,
-                "DPA Delta resident directory entry");
-        prev = entry.extent;
-      }
-      for (auto &io : d.ios)
-        io->dpu_delta_resident = &d.dpa_delta_resident;
-      std::cout << "art_ra_dpu_delta_resident cn=" << d.cfg.cn_id
-                << " extents=" << d.dpa_delta_resident.size()
-                << " bytes=" << d.dpa_delta_resident.size() * sizeof(tg::DpuDeltaResident)
-                << " status=PASS" << std::endl;
-    }
-  };
-  rdma->run(setup());
-}
-
-void prepare_ordered_delta_prefix(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster) {
-  const auto *enabled = std::getenv("DMINDEX_ART_RA_ORDERED_DELTA_PREFIX");
-  if (!enabled || std::string_view(enabled) != "1")
-    return;
-  namespace ra = index_bench::art_ra;
-  namespace tg = index_bench::tree_group;
-  using Coord = dmindex::runtime::compact::Control;
-  // The first 8 MiB of MN0 are reserved before any source arena.
-  constexpr auto slot = Coord::kOffset + Coord::kBytes;
-  static_assert(slot + 24 < (8ULL << 20));
-  const auto root = d.index->root();
-  const auto layout = d.index->ra_layout();
-  const bool base_online = std::getenv("DMINDEX_ART_RA_DPU_BASE_VIEW") != nullptr;
-  require(d.cfg.options.art_ra && layout.length_ds && layout.base_relative_ds &&
-              layout.delta_capacity == 4096 &&
-              (!std::getenv("DMINDEX_ART_RA_DPU_HOST") || base_online) &&
-              !std::getenv("DMINDEX_ART_RA_OBSOLETE_PROOF") &&
-              !std::getenv("DMINDEX_ART_RA_DS_READ_REFINE"),
-          "ordered Delta prefix requires rank DS-2B on the MN read path");
-  auto *rdma = cluster.rdma_context(0, 0)->client();
-  auto setup = [&]() -> task<> {
-    auto &io = *d.ios[0];
-    if (d.cfg.cn_id == 0) {
-      using Clock = std::chrono::steady_clock;
-      const auto begin = Clock::now();
-      const auto &arena = d.index->arenas.at(0);
-      auto result = co_await ra::build_ordered_delta_prefix(io, root, layout, *arena);
-      d.ordered_delta_views = std::move(result.views);
-      if (d.control) {
-        auto &words = *d.words[0];
-        co_await words.store(slot + 8, addr_raw(result.catalog));
-        co_await words.store(slot + 16, d.ordered_delta_views.size());
-        co_await words.store(slot, d.cfg.run_epoch);
-      }
-      const auto elapsed =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
-      std::cout << "art_ra_ordered_delta_build cn=0 extents=" << result.extents
-                << " views=" << d.ordered_delta_views.size()
-                << " navigation_bytes=" << result.navigation_bytes
-                << " source_delta_bytes=" << result.source_bytes
-                << " write_bytes=" << result.written_bytes
-                << " readback_bytes=" << result.echo_bytes
-                << " materialize_ns=" << result.materialize_ns << " wall_ns=" << elapsed
-                << " status=PASS\n"
-                << std::flush;
-    } else {
-      require(bool(d.control), "ordered Delta prefix publication requires shared control");
-      auto &words = *d.words[0];
-      const auto start = Coord::Clock::now();
-      const auto deadline = start + std::chrono::milliseconds(d.control->timeout_ms);
-      while ((co_await words.load(slot)) != d.cfg.run_epoch)
-        co_await d.control->pending(words, deadline);
-      const auto raw = co_await words.load(slot + 8);
-      const auto count = co_await words.load(slot + 16);
-      require(count <= d.cfg.records && (bool(raw) == bool(count)),
-              "ordered Delta prefix catalog bounds");
-      r_addr address;
-      std::memcpy(&address, &raw, sizeof(address));
-      require(address.mem_id == root.mem_id, "ordered Delta prefix catalog MN");
-      d.ordered_delta_views.resize(count);
-      const auto bytes = count * sizeof(ra::OrderedDeltaView);
-      auto *out = reinterpret_cast<uint8_t *>(d.ordered_delta_views.data());
-      const auto copy_begin = Coord::Clock::now();
-      for (uint64_t offset = 0; offset < bytes; offset += ra::OrderedDeltaBuild::TransferBytes)
-        co_await io.read(address + offset, out + offset,
-                         std::min<uint64_t>(ra::OrderedDeltaBuild::TransferBytes, bytes - offset),
-                         Purpose::Directory);
-      const auto copy_elapsed =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(Coord::Clock::now() - copy_begin)
-              .count();
-      std::cout << "art_ra_ordered_delta_catalog cn=" << d.cfg.cn_id << " read_bytes=" << bytes
-                << " read_wall_ns=" << copy_elapsed << "\n"
-                << std::flush;
-    }
-    uint64_t previous = 0;
-    for (const auto &view : d.ordered_delta_views) {
-      require(view.extent > previous && view.image && view.generation && view.count && view.bytes &&
-                  view.bytes <= layout.delta_capacity && !view.reserved,
-              "ordered Delta prefix catalog entry");
-      previous = view.extent;
-    }
-  };
-  try {
-    rdma->run(setup());
-  } catch (...) {
-    if (d.control)
-      try {
-        rdma->run(d.control->failed(*d.words[0], d.cfg.cn_id, d.control_phase));
-      } catch (...) {
-      }
-    throw;
-  }
-  d.ordered_delta_active = true;
-  for (auto &client : d.clients)
-    client->ra_coverage.ordered_delta_views = &d.ordered_delta_views;
-  std::cout << "art_ra_ordered_delta_memory cn=" << d.cfg.cn_id
-            << " views=" << d.ordered_delta_views.size()
-            << " table_bytes=" << d.ordered_delta_views.size() * sizeof(ra::OrderedDeltaView)
-            << " reserved_bytes=" << d.ordered_delta_views.capacity() * sizeof(ra::OrderedDeltaView)
-            << "\n"
-            << std::flush;
-}
-
-void reset_ordered_delta_stats(Driver &d) {
-  if (!d.ordered_delta_active)
-    return;
-  for (auto &client : d.clients) {
-    client->ra_coverage.ordered_delta_interval = 0;
-    client->ra_coverage.ordered_delta_stats = {};
-  }
-}
-
-void emit_ordered_delta_stats(Driver &d, std::string_view phase, size_t length, size_t window) {
-  if (!d.ordered_delta_active)
-    return;
-  const unsigned intervals = 1;
-  for (unsigned interval = 0; interval < intervals; ++interval) {
-    index_bench::art_ra::OrderedDeltaStats stats;
-    for (const auto &client : d.clients)
-      stats.add(client->ra_coverage.ordered_delta_stats[interval]);
-    std::cout << "art_ra_ordered_delta_reads cn=" << d.cfg.cn_id << " phase=" << phase
-              << " L=" << length << " window=" << window << " interval=" << interval
-              << " visits=" << stats.visits << " matched=" << stats.matched
-              << " grown=" << stats.grown << " used=" << stats.used
-              << " with_tail=" << stats.with_tail << " prefix_bytes=" << stats.prefix_bytes
-              << " tail_bytes=" << stats.tail_bytes << " saved_bytes=" << stats.saved_bytes
-              << " saved_reads=" << stats.saved_reads << " lookup_samples=" << stats.lookup_samples
-              << " lookup_ns=" << stats.lookup_ns << " updates=" << stats.updates << "\n"
-              << std::flush;
-  }
-}
-
-void audit_ordered_delta_survival(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster) {
-  if (!d.ordered_delta_active || d.cfg.cn_id != 0)
-    return;
-  namespace ra = index_bench::art_ra;
-  namespace tg = index_bench::tree_group;
-  const auto layout = d.index->ra_layout();
-  auto audit = [&]() -> task<> {
-    uint64_t live = 0, grown = 0, tail_bytes = 0;
-    for (const auto &view : d.ordered_delta_views) {
-      const auto word = co_await tg::read_word(*d.ios[0], r_addr(0, view.extent), Purpose::Header);
-      if (!ra::Control::readable(word, layout) ||
-          ra::Control::Legacy::generation(word) != view.generation)
-        continue;
-      const auto tail = ra::Control::tail(word, true);
-      require(tail >= view.bytes && ra::Control::Packed::count(word) >= view.count,
-              "ordered Delta prefix live boundary regressed");
-      ++live;
-      grown += tail > view.bytes;
-      tail_bytes += tail - view.bytes;
-    }
-    std::cout << "art_ra_ordered_delta_survival cn=0 initial=" << d.ordered_delta_views.size()
-              << " live=" << live << " grown=" << grown << " appended_live_bytes=" << tail_bytes
-              << "\n"
-              << std::flush;
-  };
-  cluster.rdma_context(0, 0)->client()->run(audit());
-}
-
 void audit_dpu_base_survival(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster) {
   if (!d.dpu_base_learning || d.cfg.cn_id != 0)
     return;
@@ -3377,7 +2691,6 @@ task<uint64_t> trace_work(Driver &d, uint32_t source, const std::string &phase, 
       d.operation_samples[source], d.cfg.cn_id, source / d.cfg.coros, source % d.cfg.coros,
       d.sample_phase ? dmindex::replay::operation_latency_log2() : -1);
   const int sampling_log2 = d.sample_phase ? dmindex::replay::operation_latency_log2() : -1;
-  const uint64_t global_source = uint64_t(d.cfg.cn_id) * d.cfg.threads * d.cfg.coros + source;
   const uint64_t sampling_offset = sampling_log2 >= 0
                                        ? sampler.sample_offset()
                                        : 0; // actual Sampler identity; no independent hash
@@ -3826,7 +3139,7 @@ task<uint64_t> trace_work(Driver &d, uint32_t source, const std::string &phase, 
     e_learning->sources[source].e_boundaries[0] = e_base_metrics();
   const bool e_replica_gate = e_learning && !d.e_oracle.empty();
   const auto heat_operations =
-      e_learning ? e_learning->heat_operations : DpuHotScanLearning::period;
+      e_learning ? e_learning->heat_operations : DpuBaseLearning::period;
   const auto e_training_end = std::min<uint64_t>(
       heat_operations, e_replica_gate ? std::max<uint64_t>(1, (local_end - local_begin) / 8)
                                       : local_end - local_begin);
@@ -3971,7 +3284,7 @@ task<uint64_t> trace_work(Driver &d, uint32_t source, const std::string &phase, 
             state.read_B_before_active = online_base_read_bytes(io.stats);
           }
           const bool sampled =
-              e_offset % DpuHotScanLearning::stride == source % DpuHotScanLearning::stride;
+              e_offset % DpuBaseLearning::stride == source % DpuBaseLearning::stride;
           if (e_offset < e_training_end && (sampled || e_learning->full_heat))
             for (unsigned mn = 0; mn < io.dpu_mn_count; ++mn)
               io.dpu_base_capture[mn] = &state.samples[mn];
@@ -4208,8 +3521,8 @@ task<uint64_t> trace_work(Driver &d, uint32_t source, const std::string &phase, 
           state.hits_before_active = io.stats.dpu_base_queries;
           state.read_B_before_active = online_base_read_bytes(io.stats);
         }
-        if (local < DpuHotScanLearning::period &&
-            local % DpuHotScanLearning::stride == source % DpuHotScanLearning::stride)
+        if (local < DpuBaseLearning::period &&
+            local % DpuBaseLearning::stride == source % DpuBaseLearning::stride)
           for (unsigned mn = 0; mn < io.dpu_mn_count; ++mn)
             io.dpu_base_capture[mn] = &state.samples[mn];
       }
@@ -4217,16 +3530,10 @@ task<uint64_t> trace_work(Driver &d, uint32_t source, const std::string &phase, 
       sample_finish(sample);
       if (base_learning) {
         io.dpu_base_capture = {};
-        if (local + 1 == DpuHotScanLearning::period)
+        if (local + 1 == DpuBaseLearning::period)
           base_learning->sources[source].ready.store(true, std::memory_order_release);
         if (source == 0 && (local + 1) % 1024 == 0 && !base_learning->installed_after)
           co_await advance_dpu_base_learning(d, local + 1);
-      }
-      if (d.dpu_hot_learning && phase == "scan") {
-        if (collect_replica_heat)
-          d.dpu_hot_learning->observe(source, local, record.keynum);
-        if (source == 0 && (local + 1) % 1024 == 0 && d.dpu_hot_learning->active < DpaHotScanRounds)
-          co_await advance_dpu_scan_learning(d, local + 1);
       }
       if (verify)
         try {
@@ -4332,7 +3639,6 @@ task<uint64_t> work(Driver &d, uint32_t source, std::string phase, ScanMode mode
         d.operation_samples[source], d.cfg.cn_id, source / d.cfg.coros, source % d.cfg.coros,
         d.sample_phase ? dmindex::replay::operation_latency_log2() : -1);
     const int sampling_log2 = d.sample_phase ? dmindex::replay::operation_latency_log2() : -1;
-    const uint64_t global_source = uint64_t(d.cfg.cn_id) * d.cfg.threads * d.cfg.coros + source;
     const uint64_t sampling_offset = sampling_log2 >= 0
                                          ? sampler.sample_offset()
                                          : 0; // actual Sampler identity; no independent hash
@@ -4654,42 +3960,6 @@ uint64_t configured_frequency_sample_ops() {
 
 void phase(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster, const std::string &name,
            ScanMode mode, size_t length, size_t count, bool timed, uint64_t global_begin = 0) {
-  if (const char *target = std::getenv("DMINDEX_CODEC_PRELOAD_CANARY");
-      target && (name == "get" || name == "scan")) {
-    using CanaryKind = index_bench::compact_codec::Kind;
-    require(range_node::enabled() && compact_native::kind() == CanaryKind::Direct &&
-                d.index->read_phase(),
-            "preload canary requires physical Direct-G1 read tree");
-    if (std::string_view(target) == "both" && !d.codec_preload_canary_arm) {
-      const bool fixed = index_bench::codec_control::fixed_pair(std::getenv("DMINDEX_CODEC_PAIR"));
-      for (auto k :
-           fixed ? std::array<CanaryKind, 2>{CanaryKind::ShortSep, CanaryKind::FixedRankShortSep5}
-           : index_bench::codec_control::enabled(std::getenv("DMINDEX_DIAGNOSTIC_CANARY"))
-               ? std::array<CanaryKind, 2>{CanaryKind::Direct, CanaryKind::ShortSep}
-               : std::array<CanaryKind, 2>{CanaryKind::Direct, CanaryKind::DirectGrouped}) {
-        d.index->direct_meta->clear_quiescent();
-        d.codec_preload_canary_arm = k;
-        phase(d, cluster, name, mode, length, count, timed, global_begin);
-      }
-      d.codec_preload_canary_arm.reset();
-      return;
-    }
-    d.codec_full_control = true;
-    if (!d.index->direct_meta->full_sealed()) {
-      auto k = d.codec_preload_canary_arm.value_or(
-          std::string_view(target) == "g5" ? CanaryKind::DirectGrouped : CanaryKind::Direct);
-      auto z = cluster.rdma_context(0, 0)->client()->run(full_meta::populate(
-          *d.ios[0], d.index->upper.root(), d.cfg.options.layout, *d.index->direct_meta, k));
-      if (d.codec_canary_digest)
-        require(d.codec_canary_digest == z.physical_digest, "same physical canary tree");
-      else
-        d.codec_canary_digest = z.physical_digest;
-      std::cout << "codec_preload_canary target_kind=" << unsigned(k) << " extents=" << z.extents
-                << " physical_digest=" << z.physical_digest
-                << " actual_facade_prefix_owned=" << d.cfg.options.layout.prefix_owned
-                << " full_resident=1 same_tree=1\n";
-    }
-  }
   WorkflowStageTimer workflow_timer{name, length};
   if (range_node::enabled())
     std::cout << "upper_header_recheck_policy phase=" << name << " L=" << length
@@ -5094,7 +4364,7 @@ void phase(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster, const std
         auto &a = d.ios[source]->stats.by[k];
         auto &b = io_before[source].by[k];
         const bool scratch =
-            (d.dpu_hot_learning || d.dpu_base_learning) && k == size_t(Purpose::Publication);
+            d.dpu_base_learning && k == size_t(Purpose::Publication);
         const auto &after = d.ios[source]->stats;
         const auto &before = io_before[source];
         const uint64_t scratch_writes =
@@ -7688,22 +6958,6 @@ void phase(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster, const std
               << " fixed_cache_object=" << sizeof(SharedCache)
               << " scope=requested_sizes_excludes_allocator_rounding_rc_control_retired\n";
   }
-  if (d.codec_full_control &&
-      !(index_bench::codec_control::enabled(std::getenv("DMINDEX_CONFIGURED_RUN")) &&
-        std::string_view(std::getenv("DMINDEX_RUN_META_MODE") ? std::getenv("DMINDEX_RUN_META_MODE")
-                                                              : "limited") == "limited") &&
-      (name == "scan" || name == "get" || name == "verify_scan" || name == "verify_get" ||
-       name == "warm_scan")) {
-    require(d.index->direct_meta && d.index->direct_meta->full_sealed(),
-            "codec full resident phase binding");
-    uint64_t miss = 0;
-    for (size_t i = 0; i < d.ios.size(); ++i)
-      miss += d.ios[i]->stats.by[size_t(Purpose::Directory)].reads -
-              io_before[i].by[size_t(Purpose::Directory)].reads;
-    require(miss == 0, "codec full resident Directory READ during query/warm/replay");
-    std::cout << "codec_full_phase_check phase=" << name << " L=" << length
-              << " directory_reads=0 sealed=1 no_eviction=1\n";
-  }
   if (d.full_meta_mode && (name == "scan" || name == "verify_scan")) {
     auto full = d.index->cache.counters();
     require(full.dir_lookups - cache_before.dir_lookups == full.dir_hits - cache_before.dir_hits &&
@@ -7904,16 +7158,6 @@ void phase(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster, const std
               << " scratch_writes=" << d.ios[0]->stats.dpu_scan_scratch_writes
               << " extents=" << extents << " view_B=" << view_bytes;
     std::cout << " status=PASS\n";
-  }
-  if (timed && name == "scan" && d.dpu_hot_learning) {
-    const auto &learning = *d.dpu_hot_learning;
-    std::cout << "art_ra_dpu_scan_learning cn=" << d.cfg.cn_id << " rounds=" << learning.active
-              << " source0_ops_before_first=" << learning.installed_after[0]
-              << " source0_ops_before_second=" << learning.installed_after[1]
-              << " sample_B=" << learning.sample_bytes << " raw_B=" << learning.raw_bytes
-              << " scratch_writes=" << d.ios[0]->stats.dpu_scan_scratch_writes
-              << " control_requests=" << learning.control_requests
-              << " control_reply_key_B=" << learning.control_reply_bytes << '\n';
   }
   if (d.cfg.options.art_ra) {
     constexpr const char *names[] = {"requests",   "request_WQE", "request_B", "reply_B",
@@ -8519,270 +7763,6 @@ void prepare_inputs(Driver &d) {
             << std::flush;
   std::cerr << "stage_exit phase=trace_prepare status=PASS\n" << std::flush;
 }
-// Read-only census of the verified tree. Never fill CN caches or enter a timed phase.
-task<> art_ra_cache_census(index_bench::tree_group::Io &io, r_addr root,
-                           const index_bench::art_ra::ExtentLayout &layout,
-                           index_bench::art_ra::ReadCaches *preload = nullptr,
-                           bool ds_prefix_cache = false) {
-  namespace ra = index_bench::art_ra;
-  using index_bench::art8::remote;
-  using index_bench::tree_group::read_word;
-  if (preload)
-    ds_prefix_cache = preload->ds_prefix_cache();
-  struct Pending {
-    ra::Slot slot;
-    std::string prefix;
-    uint8_t end;
-  };
-  const auto entry = co_await read_word(io, root, Purpose::Upper);
-  std::vector<Pending> todo{{ra::Slot{entry}, {}, 255}};
-  std::unordered_set<uint64_t> visited;
-  uint64_t upper_nodes = 0, upper_slots = 0, prefix_bytes = 0, upper_wire = 0;
-  uint64_t extents = 0, empty = 0, singleton = 0, records = 0, base_bytes = 0;
-  uint64_t meta_wire = 0, meta_read = 0, locator = 0, positions = 0, ds_prefix_bytes = 0;
-  uint64_t upper_capacity = 0, internal_slots = 0, upper_padding = 0;
-  uint64_t range_prefix = 0, locator_header = 0, bitmap_bytes = 0, anchor_bytes = 0,
-           meta_padding = 0;
-  uint64_t delta_records = 0, delta_bytes = 0;
-  std::vector<unsigned> base_counts, delta_counts;
-  while (!todo.empty()) {
-    auto pending = std::move(todo.back());
-    todo.pop_back();
-    const auto slot = pending.slot;
-    require(slot.raw && !slot.frozen(), "ART-RA census expects a live entry");
-    const auto addr = slot.address();
-    require(visited.insert((uint64_t(addr.mn) << 48) | addr.byte).second,
-            "ART-RA census repeated address");
-    Bytes wire(slot.read_bytes());
-    co_await io.read(remote(addr), wire.data(), wire.size(),
-                     slot.is_extent() ? Purpose::Directory : Purpose::Upper);
-    if (slot.is_extent()) {
-      const auto meta = ra::decode_extent_meta(wire, layout);
-      require(ra::Control::Legacy::state(meta.control) == ExtentState::Open &&
-                  ra::Control::readable(meta.control, layout),
-              "ART-RA census expects a readable Open Extent");
-      require(meta.range.prefix == pending.prefix && meta.range.start == slot.start() &&
-                  meta.range.end == pending.end,
-              "ART-RA census Extent range disagrees with parent slot");
-      if (preload)
-        preload->preload_meta(addr, meta);
-      ++extents;
-      empty += meta.N == 0;
-      singleton += meta.N == 1;
-      records += meta.N;
-      base_bytes += meta.B;
-      meta_wire += meta.M;
-      meta_read += wire.size();
-      locator += meta.locator.size();
-      positions += meta.pos_bytes();
-      if (ds_prefix_cache)
-        ds_prefix_bytes += layout.ds_entry_bytes() * ra::CachedBaseMeta::published_ds_entries(meta);
-      range_prefix += meta.range.prefix.size();
-      if (!meta.locator.empty())
-        locator_header +=
-            index_bench::compact_codec::fixed_envelope_bytes(layout.codec, meta.locator);
-      bitmap_bytes += meta.bitmap.size();
-      anchor_bytes += meta.anchors.size();
-      const auto occupied = ra::FixedExtentBytes + layout.ds_bytes() + (meta.pos_stride ? 2 : 0) +
-                            meta.range.prefix.size() + meta.locator.size() + meta.bitmap.size() +
-                            meta.anchors.size();
-      require(occupied <= meta.M, "ART-RA census Meta fields exceed M");
-      meta_padding += meta.M - occupied;
-      if (!preload) {
-        const auto tail = ra::Control::tail(meta.control, layout.ds);
-        require(tail <= layout.delta_capacity, "ART-RA census Delta tail");
-        Bytes delta(tail);
-        if (tail && ra::bi_delta::enabled()) {
-          const auto start = remote(addr) + meta.M + meta.B;
-          const auto left = ra::bi_delta::left(meta.control);
-          const auto right = ra::bi_delta::right_begin(meta.control);
-          std::vector<index_bench::tree_group::ReadRequest> reads;
-          if (left)
-            reads.push_back({start, delta.data(), left, Purpose::Directory});
-          if (right < ra::bi_delta::Capacity)
-            reads.push_back({start + right, delta.data() + left, ra::bi_delta::Capacity - right,
-                             Purpose::Directory});
-          co_await io.read_batch(std::move(reads));
-        } else if (tail) {
-          co_await io.read(remote(addr) + meta.M + meta.B, delta.data(), tail, Purpose::Directory);
-        }
-        std::span<const uint8_t> remaining(delta);
-        unsigned delta_count = 0;
-        while (!remaining.empty()) {
-          const auto record = ra::read_record(remaining, true);
-          require(bool(record), "ART-RA census Delta length/CRC");
-          const auto slot =
-              layout.new_key_bit_ds ? marked_delta_slot_bytes(record->bytes) : record->bytes;
-          require(slot <= remaining.size(), "ART-RA census Delta slot");
-          remaining = remaining.subspan(slot);
-          ++delta_count;
-        }
-        if (layout.ds)
-          require(delta_count == ra::Control::Packed::count(meta.control),
-                  "ART-RA census DS count");
-        delta_records += delta_count;
-        delta_bytes += tail;
-        base_counts.push_back(meta.N);
-        delta_counts.push_back(delta_count);
-      }
-      continue;
-    }
-    const auto node = ra::decode_upper(wire, slot.capacity());
-    require(node.header.readable(), "ART-RA census expects a readable Upper node");
-    pending.prefix.append(node.partial);
-    ++upper_nodes;
-    upper_slots += node.slots.size();
-    prefix_bytes += pending.prefix.size();
-    upper_wire += wire.size();
-    upper_capacity += node.header.capacity;
-    upper_padding += wire.size() - (16 + 9 * node.header.capacity);
-    for (const auto &child : node.slots) {
-      internal_slots += !child.slot.is_extent();
-      auto prefix = pending.prefix;
-      if (!child.slot.is_extent())
-        prefix += char(child.slot.start());
-      todo.push_back({child.slot, std::move(prefix), child.end_char});
-    }
-  }
-  require((co_await read_word(io, root, Purpose::Upper)) == entry, "ART-RA census root changed");
-  std::sort(base_counts.begin(), base_counts.end());
-  std::sort(delta_counts.begin(), delta_counts.end());
-  const auto percentile = [](const auto &v, unsigned p) {
-    return v.empty() ? 0U : v[(v.size() - 1) * p / 100];
-  };
-  if (!preload)
-    std::cout << "art_ra_space_fields cn=0 timed=0 root=" << entry
-              << " upper_root=8 upper_header=" << 8 * upper_nodes
-              << " upper_partial=" << 8 * upper_nodes
-              << " upper_slot_capacity=" << 8 * upper_capacity
-              << " upper_end_capacity=" << upper_capacity << " upper_padding=" << upper_padding
-              << " upper_total=" << upper_wire + 8 << " internal_slots=" << internal_slots
-              << " extent_slots=" << upper_slots - internal_slots
-              << " empty_slots=" << upper_capacity - upper_slots
-              << " meta_control=" << ra::ControlBytes * extents
-              << " meta_fixed_after_control=" << (ra::FixedExtentBytes - ra::ControlBytes) * extents
-              << " range_prefix=" << range_prefix << " locator_header=" << locator_header
-              << " locator_payload=" << locator - locator_header << " pos_bitmap=" << bitmap_bytes
-              << " pos_anchors=" << anchor_bytes << " ds_reserved=" << layout.ds_bytes() * extents
-              << " ds_published=" << ds_prefix_bytes << " meta_padding=" << meta_padding
-              << " meta_total=" << meta_wire << " base_records=" << records
-              << " delta_records=" << delta_records << " delta_bytes=" << delta_bytes
-              << " base_min=" << percentile(base_counts, 0)
-              << " base_p50=" << percentile(base_counts, 50)
-              << " base_p90=" << percentile(base_counts, 90)
-              << " base_max=" << percentile(base_counts, 100)
-              << " delta_min=" << percentile(delta_counts, 0)
-              << " delta_p50=" << percentile(delta_counts, 50)
-              << " delta_p90=" << percentile(delta_counts, 90)
-              << " delta_max=" << percentile(delta_counts, 100) << "\n";
-  const auto upper_fields = 18 * upper_nodes + 9 * upper_slots + prefix_bytes;
-  const auto ds_context_bytes = layout.calibrated_ds ? ra::DsCalibrationBytes * extents : 0;
-  const auto cached_fields =
-      preload ? preload->audit_meta_fields_quiescent() : ra::ReadCaches::MetaMemoryFields{};
-  const auto meta_charge = (24 + sizeof(ra::CachedBaseMeta)) * extents + locator + positions +
-                           ds_prefix_bytes + ds_context_bytes + cached_fields.obsolete_proof +
-                           cached_fields.padding;
-  std::cout << (preload ? "art_ra_meta_preload root=" : "art_ra_full_cache root=") << entry
-            << " upper_nodes=" << upper_nodes << " upper_child_slots=" << upper_slots
-            << " upper_prefix_bytes=" << prefix_bytes << " upper_wire_bytes=" << upper_wire
-            << " upper_fields_bytes=" << upper_fields
-            << " upper_charge=" << upper_fields + 16 * upper_nodes << " extents=" << extents
-            << " empty_extents=" << empty << " singleton_extents=" << singleton
-            << " base_records=" << records << " base_payload_bytes=" << base_bytes
-            << " meta_wire_bytes=" << meta_wire << " meta_read_bytes=" << meta_read
-            << " locator_bytes=" << locator << " pos_bytes=" << positions
-            << " ds_prefix_bytes=" << ds_prefix_bytes << " ds_context_bytes=" << ds_context_bytes
-            << " obsolete_proof_bytes=" << cached_fields.obsolete_proof
-            << " cache_padding_bytes=" << cached_fields.padding << " meta_charge=" << meta_charge
-            << "\n";
-}
-
-void post_load_structure(Driver &d, index_bench::bltree::BlTreeRdmaCluster &cluster) {
-  std::cerr << "stage_enter phase=structure_audit timed=0\n" << std::flush;
-  double ownership_wall = 0;
-  if (d.cfg.extent_ownership_audit) {
-    const auto ownership_begin = std::chrono::steady_clock::now();
-    d.index->prepare_extent_ownership_index_quiescent();
-    ownership_wall =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - ownership_begin).count();
-  }
-  const auto before = d.ios.front()->stats;
-  const auto cache_before = d.index->cache.counters();
-  const auto begin = std::chrono::steady_clock::now();
-  const auto s = cluster.rdma_context(0, 0)->client()->run(
-      tt::audit_structure(*d.index, *d.ios.front(), 0, true, d.cfg.extent_ownership_audit));
-  const double wall =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-  const auto after = d.ios.front()->stats;
-  const auto cache_after = d.index->cache.counters();
-  require(cache_before.upper_lookups == cache_after.upper_lookups &&
-              cache_before.dir_lookups == cache_after.dir_lookups &&
-              cache_before.fills == cache_after.fills &&
-              cache_before.live_bytes == cache_after.live_bytes,
-          "structure audit changed cache");
-  require(s.base_records + s.delta_records_derived == d.cfg.records,
-          "live Base plus Delta does not equal unique Load N");
-  require(s.terminal_descs == s.extents, "live Upper reference/Extent count mismatch");
-  uint64_t allocated = 0, highwater = 0;
-  for (const auto &arena : d.index->arenas) {
-    allocated += arena->allocated_bytes;
-    for (auto used : arena->used_offsets())
-      highwater += used;
-  }
-  require(allocated >= s.extent_bytes + s.upper_bytes, "live bytes exceed allocation");
-  require(!d.cfg.options.layout.compact_split_only || s.base_capacity == s.base_bytes,
-          "compact live Extent retained Base tail slack");
-  require(!d.cfg.options.layout.compact_split_only || !d.cfg.extent_ownership_audit ||
-              d.index->extent_ownership_entries() >= s.extents,
-          "compact ownership index misses live Extents");
-  std::cout << "structure_summary phase=post_load timed=0 audit_wall_s=" << wall
-            << " extent_ownership_audit=" << d.cfg.extent_ownership_audit
-            << " ownership_index_build_wall_s=" << ownership_wall
-            << " ownership_index_entries=" << d.index->extent_ownership_entries()
-            << " upper_pages=" << s.upper_pages << " upper_internal=" << s.upper_internal
-            << " upper_terminal=" << s.upper_terminal
-            << " empty_terminal=" << s.upper_empty_terminal << " upper_bytes=" << s.upper_bytes
-            << " terminal_extent_refs=" << s.terminal_descs << " live_extents=" << s.extents
-            << " live_extent_bytes=" << s.extent_bytes
-            << " redirect_refs=" << s.redirected_references << " groups=" << s.groups
-            << " empty_groups=" << s.empty_groups << " partial_groups=" << s.partial_groups
-            << " directory_bytes=" << s.directory_bytes << " header_bytes=" << s.header_bytes
-            << " fence_bytes=" << s.fence_bytes << " group_pivot_bytes=" << s.group_pivot_bytes
-            << " full_extent_index_content_bytes=" << s.full_extent_index_content_bytes
-            << " full_internal_upper_content_bytes=" << s.full_internal_upper_content_bytes
-            << " full_cache_content_bytes="
-            << s.full_extent_index_content_bytes + s.full_internal_upper_content_bytes
-            << " extent_ref_bytes=16 local_descriptor_bytes=10 "
-               "directory_pivots=full_key"
-            << " cache_coverage_estimate_not_RSS=1"
-            << " metadata_padding_bytes=" << s.metadata_padding_bytes
-            << " base_used_bytes=" << s.base_bytes << " base_capacity_bytes=" << s.base_capacity
-            << " base_slack_bytes=" << s.base_capacity - s.base_bytes
-            << " base_records=" << s.base_records << " delta_used_bytes=" << s.delta_bytes
-            << " delta_capacity_bytes=" << s.delta_capacity
-            << " delta_slack_bytes=" << s.delta_capacity - s.delta_bytes
-            << " delta_records_derived=" << s.delta_records_derived
-            << " allocated_bytes_cumulative=" << allocated
-            << " highwater_bytes_cumulative=" << highwater
-            << " allocator_alignment_padding_bytes=" << highwater - allocated
-            << " historical_not_live_bytes=" << allocated - s.extent_bytes - s.upper_bytes
-            << " unique_records_checked=" << d.cfg.records << " cache_unchanged=1\n";
-  for (auto [level, pages] : s.upper_by_level)
-    std::cout << "structure_upper_level level=" << level << " pages=" << pages << "\n";
-  for (auto [count, groups] : s.group_records_histogram)
-    std::cout << "structure_group_histogram records=" << count << " groups=" << groups << "\n";
-  for (auto [bytes, extents] : s.delta_used_histogram)
-    std::cout << "structure_delta_histogram used_bytes=" << bytes << " extents=" << extents << "\n";
-  for (size_t p = 0; p < size_t(Purpose::Count); ++p) {
-    const auto &a = after.by[p], &b = before.by[p];
-    std::cout << "audit_rdma_delta purpose=" << p << " reads=" << a.reads - b.reads
-              << " read_bytes=" << a.read_bytes - b.read_bytes
-              << " completions=" << a.completions - b.completions
-              << " stages=" << a.stages - b.stages << "\n";
-  }
-  std::cout << std::flush;
-  std::cerr << "stage_exit phase=structure_audit status=PASS\n" << std::flush;
-}
 #include "../test/rdma_checks.inc"
 } // namespace
 int main(int argc, char **argv) {
@@ -8796,7 +7776,7 @@ int main(int argc, char **argv) {
         << R"("configured_run":true,"codecs":["b","shortsep","li-e0"],"meta_modes":["limited"],)"
         << R"("art_ra_correctness":true,"art_ra_side_320_count_guard":true,)"
         << R"("art_ra_residual_pos":true,"art_ra_meta_associative":true,)"
-        << R"("art_ra_prior_success_precheck_removed":true,"art_ra_ordered_delta_prefix":true,)"
+        << R"("art_ra_prior_success_precheck_removed":true,)"
         << R"("compact_fast_build":true,"art_ra_length_ds16":true,)"
         << R"("art_ra_ds_rank_contract":true,"art_ra_baseline_defaults":true,)"
         << R"("art_ra_ds_relative_coordinate":true,"art_ra_reuse_built_meta":true,)"
@@ -8814,6 +7794,7 @@ int main(int argc, char **argv) {
   try {
     Driver d;
     d.cfg = parse(argc, argv);
+    d.cpu_frequency_sample_ops = configured_frequency_sample_ops();
     // The small, single-CN correctness check uses the same binary as the measured replay.
     const bool replay = d.cfg.trace_mode == "common" && d.cfg.query_phases == "e";
     const bool check = d.cfg.trace_mode == "synthetic" && d.cfg.num_cn == 1 &&
@@ -8890,8 +7871,6 @@ int main(int argc, char **argv) {
       require(std::getenv("MLX5_TOTAL_UUARS") &&
                   std::string(std::getenv("MLX5_TOTAL_UUARS")) == "100",
               "common trace client requires MLX5_TOTAL_UUARS=100");
-    // Topology/trace/arena planning is wired, but the distributed init/barrier
-    // module must be installed before enabling an actual multi-CN execution.
     require(c.num_cn == 1 || c.enable_multicn, "multi-CN execution requires --enable-multicn 1");
     std::cout << "tree_extent_config object=" << object
               << " wire_version=" << c.options.layout.wire_version()
@@ -9425,8 +8404,10 @@ int main(int argc, char **argv) {
         for (size_t i = 1; i < d.e_oracle.size(); ++i)
           require(d.e_oracle[i - 1].first != d.e_oracle[i].first, "E gate hash collision");
       }
-      if (std::getenv("DMINDEX_ART_RA_DPU_BASE_VIEW"))
-        prepare_scan_reply_cache(d, cluster);
+      if (std::getenv("DMINDEX_ART_RA_DPU_BASE_VIEW")) {
+        require(c.options.art_ra && d.ios[0]->dpu_scan_read, "Base view READ configuration");
+        prepare_dpu_online_base(d, cluster);
+      }
       const auto *base_audit_path = std::getenv("DMINDEX_ART_RA_BASE_ACCESS_AUDIT");
       if (base_audit_path) {
         require(c.get_queries <= UINT32_MAX && d.e_fixed_keys && d.dpu_base_learning &&
